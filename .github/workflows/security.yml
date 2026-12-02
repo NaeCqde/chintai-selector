@@ -14,8 +14,14 @@ name: security
 # 2. A pull request from a fork or anybody else (event pull_request_target): the code of the pull request is NEVER checked out
 #    or run here, and the agent has no token and no shell (it can only read files and write the comment and the decision): it only
 #    reads the diff, fetched by a step before it (as data: everything in the pull request is untrusted and may try to give it
-#    orders), and writes a decision. A separate step without the agent posts the comment and merges only if the
+#    orders), and writes a decision. A separate job on a fresh runner without the agent posts the comment and merges only if the
 #    decision says so AND fixed rules hold (small change, no workflow / dependency / build-script / install-script files, CI green).
+#
+# What the agent cannot do, in any job:
+# reach the runner that holds the token (`GITHUB_ENV` and `GITHUB_PATH` are turned aside, and the judgement of a pull request
+# from somebody else is a separate job: a BASH_ENV that the agent writes cannot reach the token's shell). What it can still do is
+# talk to the network, so an injection that makes it run code can leak its API key: treat the key as disposable and rotate it
+# when a pull request from a stranger looks like it tried.
 # 3. Once a week (a weekday and hour of its own per repository, so the usage is spread over the week), and by hand: the agent
 #    merges the open Dependabot pull requests whose checks pass, handles the open Dependabot alerts, reads the whole repository,
 #    fixes the vulnerabilities, opens a pull request and merges it once the checks pass. A first step decides in a few seconds
@@ -80,6 +86,9 @@ jobs:
             - name: Install pi
               run: |
                   command -v pi >/dev/null && exit 0
+                  # Install outside the checkout: npm reads the .npmrc of the current directory, and the
+                  # pull request branch is untrusted.
+                  cd "$RUNNER_TEMP"
                   npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
                   echo "$RUNNER_TEMP/pi/node_modules/.bin" >> "$GITHUB_PATH"
             - name: Review of the pull request (pi, opencode-go deepseek-v4.1-flash)
@@ -121,6 +130,10 @@ jobs:
                   # Plain string replacement: the values are not run through the shell again.
                   PROMPT=${PROMPT//@@BASE_REF@@/$BASE_REF}
                   PROMPT=${PROMPT//@@HEAD_REF@@/$HEAD_REF}
+                  # The agent must not set the environment of the next step (GITHUB_ENV / GITHUB_PATH):
+                  # a file of the pull request could otherwise make it write BASH_ENV there and run code
+                  # in the step that holds the token.
+                  GITHUB_ENV="$RUNNER_TEMP/env.ignored" GITHUB_PATH="$RUNNER_TEMP/path.ignored" \
                   pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking low \
                       --tools "read,grep,find,ls,edit,write,bash" \
                       --no-extensions --no-skills --no-mcp --no-context-files --no-approve \
@@ -150,13 +163,19 @@ jobs:
                       (`gh pr comment ${{ github.event.pull_request.number }} --body-file <file>`). Do not edit, commit, push or merge.
                   PROMPT
                   PROMPT=${PROMPT//@@BASE_REF@@/$BASE_REF}
+                  # The agent must not set the environment of the next step (GITHUB_ENV / GITHUB_PATH):
+                  # a file of the pull request could otherwise make it write BASH_ENV there and run code
+                  # in the step that holds the token.
+                  GITHUB_ENV="$RUNNER_TEMP/env.ignored" GITHUB_PATH="$RUNNER_TEMP/path.ignored" \
                   pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking low \
                       --tools "read,grep,find,ls,write,bash" \
                       --no-extensions --no-skills --no-mcp --no-context-files --no-approve \
                       "$PROMPT"
             - name: Merge if the review found nothing left and the pull request looks finished
               env:
-                  GH_TOKEN: ${{ secrets.WEEKLY_SECURITY_TOKEN }}
+                  # Only the owner's token here when the author is the owner: a fix commit of a collaborator's pull request must
+                  # not be able to leave a BASH_ENV that runs in this step with the token that bypasses the branch protection.
+                  GH_TOKEN: ${{ (github.event.pull_request.user.login == github.repository_owner && secrets.WEEKLY_SECURITY_TOKEN) || '' }}
                   PR: ${{ github.event.pull_request.number }}
                   AUTHOR: ${{ github.event.pull_request.user.login }}
                   OWNER: ${{ github.repository_owner }}
@@ -198,6 +217,7 @@ jobs:
                   }
                   [ -n "$GH_TOKEN" ] || { echo "no WEEKLY_SECURITY_TOKEN: not merging"; exit 0; }
                   [ -f "$DECISION" ] || { echo "no decision file: not merging"; exit 0; }
+                  [ "$(jq -r '.merge|type' "$DECISION" 2>/dev/null)" = "boolean" ] || { echo "malformed decision file: not merging"; exit 0; }
                   [ "$(jq -r '.merge' "$DECISION")" = "true" ] || { echo "not merged: $(jq -r '.reason' "$DECISION")"; exit 0; }
                   why=$(unfinished) && { say "Not merged automatically: $why."; exit 0; }
                   # the head now: the review may have pushed a fix
@@ -234,6 +254,9 @@ jobs:
             - name: Install pi
               run: |
                   command -v pi >/dev/null && exit 0
+                  # Install outside the checkout: npm reads the .npmrc of the current directory, and the
+                  # pull request branch is untrusted.
+                  cd "$RUNNER_TEMP"
                   npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
                   echo "$RUNNER_TEMP/pi/node_modules/.bin" >> "$GITHUB_PATH"
             # The pull request is fetched here, by a step without the agent: the agent then only reads files, so nothing that the
@@ -276,17 +299,51 @@ jobs:
                          lists, TODO / FIXME / placeholder code that the change itself adds, half-done features, failing or missing tests the
                          author mentions). Say in the comment what is missing.
                   PROMPT
+                  # The agent must not set the environment of the next step (GITHUB_ENV / GITHUB_PATH):
+                  # a file of the pull request could otherwise make it write BASH_ENV there and run code
+                  # in the step that holds the token.
+                  GITHUB_ENV="$RUNNER_TEMP/env.ignored" GITHUB_PATH="$RUNNER_TEMP/path.ignored" \
                   pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking low \
                       --tools "read,grep,find,ls,write" \
                       --no-extensions --no-skills --no-mcp --no-context-files --no-approve \
                       "$PROMPT"
-            # Without Claude: the fixed rules decide, whatever the decision file says.
+            # The token is not in this job: the agent uploads its two files and a fresh runner judges and merges in the next job.
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: external-decision
+                  path: |
+                      ${{ runner.temp }}/decision.json
+                      ${{ runner.temp }}/comment.md
+                  if-no-files-found: warn
+                  retention-days: 1
+
+    external-merge:
+        name: Comment and merge a pull request from somebody else
+        needs: external
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        permissions:
+            contents: read
+            pull-requests: read
+        steps:
+            # The BASE branch only: the code of the pull request is never checked out, built or run in this job.
+            - uses: actions/checkout@v4
+              with:
+                  fetch-depth: 1
+            - uses: actions/download-artifact@v4
+              continue-on-error: true
+              with:
+                  name: external-decision
+                  path: ${{ runner.temp }}/external
+            # No agent ran on this runner: the fixed rules decide, whatever the decision file says.
             - name: Merge if the decision and the fixed rules agree
               env:
                   BASE: ${{ github.base_ref }}
                   GH_TOKEN: ${{ secrets.WEEKLY_SECURITY_TOKEN }}
                   PR: ${{ github.event.pull_request.number }}
                   SHA: ${{ github.event.pull_request.head.sha }}
+                  DECISION: ${{ runner.temp }}/external/decision.json
+                  COMMENT: ${{ runner.temp }}/external/comment.md
               run: |
                   say() { echo "$1"; gh pr comment "$PR" --body "$1" || true; }
                   # The comment of the agent is posted here, not by the agent: it had no token.
@@ -323,6 +380,7 @@ jobs:
                   }
                   [ -n "$GH_TOKEN" ] || { echo "no WEEKLY_SECURITY_TOKEN: not merging"; exit 0; }
                   [ -f "$DECISION" ] || { echo "no decision file: not merging"; exit 0; }
+                  [ "$(jq -r '.merge|type' "$DECISION" 2>/dev/null)" = "boolean" ] || { echo "malformed decision file: not merging"; exit 0; }
                   [ "$(jq -r '.merge' "$DECISION")" = "true" ] || { echo "the agent decided not to merge: $(jq -r '.reason' "$DECISION")"; exit 0; }
                   # the head must still be the one that was judged
                   [ "$(gh pr view "$PR" --json headRefOid --jq .headRefOid)" = "$SHA" ] || { echo "the pull request changed after the judgement"; exit 0; }
@@ -379,6 +437,9 @@ jobs:
             - name: Install pi
               run: |
                   command -v pi >/dev/null && exit 0
+                  # Install outside the checkout: npm reads the .npmrc of the current directory, and the
+                  # pull request branch is untrusted.
+                  cd "$RUNNER_TEMP"
                   npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
                   echo "$RUNNER_TEMP/pi/node_modules/.bin" >> "$GITHUB_PATH"
             - name: Weekly security maintenance (pi, opencode-go deepseek-v4.1-flash)
@@ -415,6 +476,10 @@ jobs:
                          run that is not finished (if the list is still empty, there is no CI for this change). When every run has finished and
                          none failed, merge with `gh pr merge --squash --delete-branch`. If a run fails, leave the PR open and say why in a comment.
                   PROMPT
+                  # The agent must not set the environment of the next step (GITHUB_ENV / GITHUB_PATH):
+                  # a file of the pull request could otherwise make it write BASH_ENV there and run code
+                  # in the step that holds the token.
+                  GITHUB_ENV="$RUNNER_TEMP/env.ignored" GITHUB_PATH="$RUNNER_TEMP/path.ignored" \
                   pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking medium \
                       --tools "read,grep,find,ls,edit,write,bash" \
                       --no-extensions --no-skills --no-mcp --no-context-files --no-approve \
