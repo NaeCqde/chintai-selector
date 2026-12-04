@@ -512,7 +512,10 @@ mod tests {
     #[test]
     fn station_names_are_read_in_place() {
         let raw = r#"{"building":"x","stations":[{"line":"a","station":"渋谷","walk_min":3},{"station":""},{"line":"b"},{"station":"駒場 \"east\""}]}"#;
-        assert_eq!(stations_from_raw_json(raw), vec!["渋谷".to_string(), "駒場 \"east\"".to_string()]);
+        assert_eq!(
+            stations_from_raw_json(raw),
+            vec!["渋谷".to_string(), "駒場 \"east\"".to_string()]
+        );
         assert!(stations_from_raw_json(r#"{"building":"x"}"#).is_empty());
         assert!(stations_from_raw_json("not json").is_empty());
     }
